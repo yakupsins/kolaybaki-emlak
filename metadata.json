@@ -1,0 +1,6 @@
+{
+  "name": "Kolaybakı Altın Emlak",
+  "description": "Kolaybakı Altın Emlak Ofis CRM, Portföy, Müşteri, Talep Eşleştirme, Sözleşme ve Ajanda Yönetim Sistemi",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
