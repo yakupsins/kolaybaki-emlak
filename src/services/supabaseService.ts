@@ -1,8 +1,10 @@
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { createClient, RealtimePostgresChangesPayload, SupabaseClient } from '@supabase/supabase-js';
 import {
   ActivityLog,
   Advisor,
   AdvisorRole,
+  AgendaTask,
+  Announcement,
   Currency,
   Customer,
   CustomerNote,
@@ -14,7 +16,9 @@ import {
   Property,
   PropertyCategory,
   PropertyStatus,
+  RentalContract,
   SupabaseConfig,
+  TaskType,
 } from '../types';
 
 export interface SupabaseResult<T = void> {
@@ -26,25 +30,83 @@ export interface SupabaseResult<T = void> {
 
 let cachedClient: { key: string; client: SupabaseClient } | null = null;
 
-export function isSupabaseConfigured(config: SupabaseConfig): boolean {
-  return Boolean(config.url?.trim() && config.anonKey?.trim());
+export function getEnvSupabaseConfig(): { url: string; anonKey: string; hasEnv: boolean } {
+  const url = (import.meta.env.VITE_SUPABASE_URL ?? '').trim();
+  const anonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY ?? '').trim();
+  return {
+    url,
+    anonKey,
+    hasEnv: Boolean(url && anonKey),
+  };
 }
 
-export function getSupabaseClient(config: SupabaseConfig): SupabaseClient {
-  const url = config.url.trim();
-  const anonKey = config.anonKey.trim();
-  if (!url || !anonKey) {
+export function resolveSupabaseConfig(config?: SupabaseConfig): {
+  url: string;
+  anonKey: string;
+  source: 'manual' | 'env' | 'none';
+  hasEnv: boolean;
+} {
+  const env = getEnvSupabaseConfig();
+  const manualUrl = config?.url?.trim() || '';
+  const manualKey = config?.anonKey?.trim() || '';
+
+  // Kullanıcı Ayarlar'dan manuel değer girip kaydettiyse onu kullan;
+  // boş bırakıldıysa doğrudan ortam değişkenlerini (VITE_SUPABASE_URL / ANON_KEY) kullan.
+  if (manualUrl && manualKey) {
+    return {
+      url: manualUrl,
+      anonKey: manualKey,
+      source: 'manual',
+      hasEnv: env.hasEnv,
+    };
+  }
+
+  if (env.hasEnv) {
+    return {
+      url: env.url,
+      anonKey: env.anonKey,
+      source: 'env',
+      hasEnv: true,
+    };
+  }
+
+  return {
+    url: manualUrl || env.url,
+    anonKey: manualKey || env.anonKey,
+    source: 'none',
+    hasEnv: env.hasEnv,
+  };
+}
+
+export function isSupabaseConfigured(config?: SupabaseConfig): boolean {
+  const resolved = resolveSupabaseConfig(config);
+  return Boolean(resolved.url && resolved.anonKey);
+}
+
+export function getSupabaseClient(config?: SupabaseConfig): SupabaseClient {
+  const resolved = resolveSupabaseConfig(config);
+  if (!resolved.url || !resolved.anonKey) {
     throw new Error('Supabase Project URL ve Anon Key girilmelidir.');
   }
-  const cacheKey = `${url}|${anonKey}`;
+  const cacheKey = `${resolved.url}|${resolved.anonKey}`;
   if (cachedClient && cachedClient.key === cacheKey) {
     return cachedClient.client;
   }
-  const client = createClient(url, anonKey, {
+  const client = createClient(resolved.url, resolved.anonKey, {
     auth: { persistSession: false },
   });
   cachedClient = { key: cacheKey, client };
   return client;
+}
+
+function isMissingTableError(err: unknown): boolean {
+  const supaErr = err as { code?: string; message?: string } | null;
+  if (!supaErr) return false;
+  return (
+    supaErr.code === '42P01' ||
+    supaErr.code === 'PGRST205' ||
+    Boolean(supaErr.message?.includes('Could not find the table'))
+  );
 }
 
 function logAndFormatError(table: string, operation: string, err: unknown): string {
@@ -78,7 +140,7 @@ function logAndFormatError(table: string, operation: string, err: unknown): stri
   return `[${table}] ${operation} hatası: ${baseMsg}${extras ? ` (${extras})` : ''}`;
 }
 
-export const SUPABASE_SETUP_SQL = `-- Kolaybakı Altın Emlak - Supabase Tabloları (SQL Editor'de çalıştırın)
+export const SUPABASE_SETUP_SQL = `-- Kolaybakı Altın Emlak - Supabase Tabloları ve Realtime Kurulumu
 
 create table if not exists public.profiles (
   id uuid primary key default gen_random_uuid(),
@@ -175,18 +237,91 @@ create table if not exists public.activity_logs (
   created_at timestamptz not null default now()
 );
 
--- RLS Politikaları (Geliştirme / Ofis içi kullanım için)
+create table if not exists public.rental_contracts (
+  id uuid primary key default gen_random_uuid(),
+  property_id text,
+  property_title text not null,
+  landlord_name text not null,
+  landlord_phone text default '',
+  tenant_name text not null,
+  tenant_phone text default '',
+  start_date text not null,
+  end_date text not null,
+  monthly_rent numeric not null default 0,
+  currency text not null default 'TL',
+  deposit numeric not null default 0,
+  annual_increase_rate numeric not null default 0,
+  payment_day integer not null default 1,
+  notes text default '',
+  status text not null default 'Aktif',
+  created_by_id text default '',
+  created_by_name text default '',
+  updated_by_id text default '',
+  updated_by_name text default '',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.agenda_tasks (
+  id uuid primary key default gen_random_uuid(),
+  title text not null,
+  type text not null default 'Yer Gösterme',
+  due_date text not null,
+  due_time text default '10:00',
+  related_property_id text,
+  related_property_title text,
+  related_customer_name text,
+  assigned_to_id text default '',
+  assigned_to_name text default '',
+  completed boolean not null default false,
+  notes text default '',
+  created_by_id text default '',
+  created_by_name text default '',
+  updated_by_id text default '',
+  updated_by_name text default '',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.announcements (
+  id uuid primary key default gen_random_uuid(),
+  title text not null,
+  message text not null,
+  priority text not null default 'Normal',
+  created_by_id text default '',
+  created_by_name text default '',
+  created_at timestamptz not null default now()
+);
+
+-- RLS Politikaları
 alter table public.profiles enable row level security;
 alter table public.portfolios enable row level security;
 alter table public.customers enable row level security;
 alter table public.requests enable row level security;
 alter table public.activity_logs enable row level security;
+alter table public.rental_contracts enable row level security;
+alter table public.agenda_tasks enable row level security;
+alter table public.announcements enable row level security;
 
 create policy "profiles_all" on public.profiles for all using (true) with check (true);
 create policy "portfolios_all" on public.portfolios for all using (true) with check (true);
 create policy "customers_all" on public.customers for all using (true) with check (true);
 create policy "requests_all" on public.requests for all using (true) with check (true);
-create policy "activity_logs_all" on public.activity_logs for all using (true) with check (true);`;
+create policy "activity_logs_all" on public.activity_logs for all using (true) with check (true);
+create policy "rental_contracts_all" on public.rental_contracts for all using (true) with check (true);
+create policy "agenda_tasks_all" on public.agenda_tasks for all using (true) with check (true);
+create policy "announcements_all" on public.announcements for all using (true) with check (true);
+
+-- Realtime Yayınını Aktifleştirme
+alter publication supabase_realtime add table
+  public.profiles,
+  public.portfolios,
+  public.customers,
+  public.requests,
+  public.activity_logs,
+  public.rental_contracts,
+  public.agenda_tasks,
+  public.announcements;`;
 
 function parseStringArray(val: unknown): string[] {
   if (Array.isArray(val)) return val.map((v) => String(v));
@@ -437,10 +572,78 @@ function activityRowToLog(row: Record<string, unknown>): ActivityLog {
   };
 }
 
+function contractRowToContract(row: Record<string, unknown>): RentalContract {
+  const createdAt = String(row.created_at ?? new Date().toISOString());
+  return {
+    id: String(row.id),
+    propertyId: row.property_id ? String(row.property_id) : undefined,
+    propertyTitle: String(row.property_title ?? ''),
+    landlordName: String(row.landlord_name ?? ''),
+    landlordPhone: String(row.landlord_phone ?? ''),
+    tenantName: String(row.tenant_name ?? ''),
+    tenantPhone: String(row.tenant_phone ?? ''),
+    startDate: String(row.start_date ?? ''),
+    endDate: String(row.end_date ?? ''),
+    monthlyRent: Number(row.monthly_rent) || 0,
+    currency: (row.currency as Currency) || 'TL',
+    deposit: Number(row.deposit) || 0,
+    annualIncreaseRate: Number(row.annual_increase_rate) || 0,
+    paymentDay: Number(row.payment_day) || 1,
+    notes: String(row.notes ?? ''),
+    status: (row.status as RentalContract['status']) || 'Aktif',
+    createdById: String(row.created_by_id ?? ''),
+    createdByName: String(row.created_by_name ?? ''),
+    createdAt,
+    updatedById: String(row.updated_by_id ?? row.created_by_id ?? ''),
+    updatedByName: String(row.updated_by_name ?? row.created_by_name ?? ''),
+    updatedAt: String(row.updated_at ?? createdAt),
+  };
+}
+
+function taskRowToTask(row: Record<string, unknown>): AgendaTask {
+  const createdAt = String(row.created_at ?? new Date().toISOString());
+  return {
+    id: String(row.id),
+    title: String(row.title ?? ''),
+    type: (row.type as TaskType) || 'Yer Gösterme',
+    dueDate: String(row.due_date ?? ''),
+    dueTime: String(row.due_time ?? '10:00'),
+    relatedPropertyId: row.related_property_id ? String(row.related_property_id) : undefined,
+    relatedPropertyTitle: row.related_property_title
+      ? String(row.related_property_title)
+      : undefined,
+    relatedCustomerName: row.related_customer_name
+      ? String(row.related_customer_name)
+      : undefined,
+    assignedToId: String(row.assigned_to_id ?? ''),
+    assignedToName: String(row.assigned_to_name ?? ''),
+    completed: Boolean(row.completed),
+    notes: String(row.notes ?? ''),
+    createdById: String(row.created_by_id ?? ''),
+    createdByName: String(row.created_by_name ?? ''),
+    createdAt,
+    updatedById: String(row.updated_by_id ?? row.created_by_id ?? ''),
+    updatedByName: String(row.updated_by_name ?? row.created_by_name ?? ''),
+    updatedAt: String(row.updated_at ?? createdAt),
+  };
+}
+
+function announcementRowToAnnouncement(row: Record<string, unknown>): Announcement {
+  return {
+    id: String(row.id),
+    title: String(row.title ?? ''),
+    message: String(row.message ?? ''),
+    priority: (row.priority as Announcement['priority']) || 'Normal',
+    createdById: String(row.created_by_id ?? ''),
+    createdByName: String(row.created_by_name ?? ''),
+    createdAt: String(row.created_at ?? new Date().toISOString()),
+  };
+}
+
 // ---------- Connection Test ----------
 
 export async function testSupabaseConnection(
-  config: SupabaseConfig
+  config?: SupabaseConfig
 ): Promise<SupabaseResult> {
   if (!isSupabaseConfigured(config)) {
     return { ok: false, message: 'Supabase Project URL ve Anon Key girilmelidir.' };
@@ -451,7 +654,6 @@ export async function testSupabaseConnection(
   try {
     const client = getSupabaseClient(config);
 
-    // Explicitly verify portfolios columns too
     const { error: portfolioColErr } = await client
       .from('portfolios')
       .select(
@@ -481,7 +683,7 @@ export async function testSupabaseConnection(
     return {
       ok: true,
       message:
-        'Supabase bağlantısı ve 5 tablo (portfolios, customers, requests, profiles, activity_logs) doğrulandı.',
+        'Supabase bağlantısı ve çekirdek tablolar (portfolios, customers, requests, profiles, activity_logs) doğrulandı.',
     };
   } catch (err) {
     const msg = logAndFormatError('supabase', 'Bağlantı Testi', err);
@@ -497,11 +699,14 @@ export interface CloudSyncPayload {
   customers: Customer[];
   demands: Demand[];
   activities: ActivityLog[];
+  contracts: RentalContract[];
+  tasks: AgendaTask[];
+  announcements: Announcement[];
   errors: string[];
 }
 
 export async function fetchAllFromSupabase(
-  config: SupabaseConfig
+  config?: SupabaseConfig
 ): Promise<SupabaseResult<CloudSyncPayload>> {
   if (!isSupabaseConfigured(config)) {
     return { ok: false, message: 'Supabase yapılandırması eksik.' };
@@ -509,12 +714,15 @@ export async function fetchAllFromSupabase(
   try {
     const client = getSupabaseClient(config);
 
-    const [pRes, prRes, cRes, rRes, aRes] = await Promise.all([
+    const [pRes, prRes, cRes, rRes, aRes, ctRes, tRes, anRes] = await Promise.all([
       client.from('portfolios').select('*').order('created_at', { ascending: false }),
       client.from('profiles').select('*').order('created_at', { ascending: true }),
       client.from('customers').select('*').order('created_at', { ascending: false }),
       client.from('requests').select('*').order('created_at', { ascending: false }),
       client.from('activity_logs').select('*').order('created_at', { ascending: false }).limit(200),
+      client.from('rental_contracts').select('*').order('created_at', { ascending: false }),
+      client.from('agenda_tasks').select('*').order('due_date', { ascending: true }),
+      client.from('announcements').select('*').order('created_at', { ascending: false }),
     ]);
 
     const errors: string[] = [];
@@ -523,6 +731,28 @@ export async function fetchAllFromSupabase(
     if (cRes.error) errors.push(logAndFormatError('customers', 'Okuma', cRes.error));
     if (rRes.error) errors.push(logAndFormatError('requests', 'Okuma', rRes.error));
     if (aRes.error) errors.push(logAndFormatError('activity_logs', 'Okuma', aRes.error));
+
+    if (ctRes.error) {
+      if (isMissingTableError(ctRes.error)) {
+        console.warn('[Supabase Bilgi] rental_contracts tablosu henüz oluşturulmamış.');
+      } else {
+        errors.push(logAndFormatError('rental_contracts', 'Okuma', ctRes.error));
+      }
+    }
+    if (tRes.error) {
+      if (isMissingTableError(tRes.error)) {
+        console.warn('[Supabase Bilgi] agenda_tasks tablosu henüz oluşturulmamış.');
+      } else {
+        errors.push(logAndFormatError('agenda_tasks', 'Okuma', tRes.error));
+      }
+    }
+    if (anRes.error) {
+      if (isMissingTableError(anRes.error)) {
+        console.warn('[Supabase Bilgi] announcements tablosu henüz oluşturulmamış.');
+      } else {
+        errors.push(logAndFormatError('announcements', 'Okuma', anRes.error));
+      }
+    }
 
     const payload: CloudSyncPayload = {
       properties: (pRes.data || []).map((row) =>
@@ -539,6 +769,13 @@ export async function fetchAllFromSupabase(
       ),
       activities: (aRes.data || []).map((row) =>
         activityRowToLog(row as Record<string, unknown>)
+      ),
+      contracts: (ctRes.data || []).map((row) =>
+        contractRowToContract(row as Record<string, unknown>)
+      ),
+      tasks: (tRes.data || []).map((row) => taskRowToTask(row as Record<string, unknown>)),
+      announcements: (anRes.data || []).map((row) =>
+        announcementRowToAnnouncement(row as Record<string, unknown>)
       ),
       errors,
     };
@@ -945,6 +1182,270 @@ export async function fetchProfilesFromSupabase(
   }
 }
 
+// ---------- RENTAL CONTRACTS CRUD ----------
+
+export async function createContractInSupabase(
+  config: SupabaseConfig,
+  contract: RentalContract
+): Promise<SupabaseResult<RentalContract>> {
+  try {
+    const client = getSupabaseClient(config);
+    const payload = {
+      property_id: contract.propertyId || null,
+      property_title: contract.propertyTitle,
+      landlord_name: contract.landlordName,
+      landlord_phone: contract.landlordPhone,
+      tenant_name: contract.tenantName,
+      tenant_phone: contract.tenantPhone,
+      start_date: contract.startDate,
+      end_date: contract.endDate,
+      monthly_rent: Number(contract.monthlyRent) || 0,
+      currency: contract.currency,
+      deposit: Number(contract.deposit) || 0,
+      annual_increase_rate: Number(contract.annualIncreaseRate) || 0,
+      payment_day: Number(contract.paymentDay) || 1,
+      notes: contract.notes,
+      status: contract.status,
+      created_by_id: contract.createdById,
+      created_by_name: contract.createdByName,
+      updated_by_id: contract.updatedById,
+      updated_by_name: contract.updatedByName,
+    };
+    const { data, error } = await client
+      .from('rental_contracts')
+      .insert(payload)
+      .select('*')
+      .single();
+
+    if (error) {
+      return { ok: false, message: logAndFormatError('rental_contracts', 'Ekleme (INSERT)', error) };
+    }
+    return {
+      ok: true,
+      data: contractRowToContract(data as Record<string, unknown>),
+      message: 'Kira sözleşmesi Supabase veritabanına kaydedildi.',
+    };
+  } catch (err) {
+    return { ok: false, message: logAndFormatError('rental_contracts', 'Ekleme (INSERT)', err) };
+  }
+}
+
+export async function updateContractInSupabase(
+  config: SupabaseConfig,
+  id: string,
+  contract: RentalContract
+): Promise<SupabaseResult<RentalContract>> {
+  try {
+    const client = getSupabaseClient(config);
+    const payload = {
+      property_id: contract.propertyId || null,
+      property_title: contract.propertyTitle,
+      landlord_name: contract.landlordName,
+      landlord_phone: contract.landlordPhone,
+      tenant_name: contract.tenantName,
+      tenant_phone: contract.tenantPhone,
+      start_date: contract.startDate,
+      end_date: contract.endDate,
+      monthly_rent: Number(contract.monthlyRent) || 0,
+      currency: contract.currency,
+      deposit: Number(contract.deposit) || 0,
+      annual_increase_rate: Number(contract.annualIncreaseRate) || 0,
+      payment_day: Number(contract.paymentDay) || 1,
+      notes: contract.notes,
+      status: contract.status,
+      updated_by_id: contract.updatedById,
+      updated_by_name: contract.updatedByName,
+      updated_at: new Date().toISOString(),
+    };
+    const { data, error } = await client
+      .from('rental_contracts')
+      .update(payload)
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (error) {
+      return { ok: false, message: logAndFormatError('rental_contracts', 'Güncelleme (UPDATE)', error) };
+    }
+    return {
+      ok: true,
+      data: contractRowToContract(data as Record<string, unknown>),
+      message: 'Kira sözleşmesi Supabase üzerinde güncellendi.',
+    };
+  } catch (err) {
+    return { ok: false, message: logAndFormatError('rental_contracts', 'Güncelleme (UPDATE)', err) };
+  }
+}
+
+export async function deleteContractInSupabase(
+  config: SupabaseConfig,
+  id: string
+): Promise<SupabaseResult> {
+  try {
+    const client = getSupabaseClient(config);
+    const { error } = await client.from('rental_contracts').delete().eq('id', id);
+    if (error) {
+      return { ok: false, message: logAndFormatError('rental_contracts', 'Silme (DELETE)', error) };
+    }
+    return { ok: true, message: 'Kira sözleşmesi Supabase tablosundan silindi.' };
+  } catch (err) {
+    return { ok: false, message: logAndFormatError('rental_contracts', 'Silme (DELETE)', err) };
+  }
+}
+
+// ---------- AGENDA TASKS CRUD ----------
+
+export async function createTaskInSupabase(
+  config: SupabaseConfig,
+  task: AgendaTask
+): Promise<SupabaseResult<AgendaTask>> {
+  try {
+    const client = getSupabaseClient(config);
+    const payload = {
+      title: task.title,
+      type: task.type,
+      due_date: task.dueDate,
+      due_time: task.dueTime,
+      related_property_id: task.relatedPropertyId || null,
+      related_property_title: task.relatedPropertyTitle || null,
+      related_customer_name: task.relatedCustomerName || null,
+      assigned_to_id: task.assignedToId,
+      assigned_to_name: task.assignedToName,
+      completed: task.completed,
+      notes: task.notes,
+      created_by_id: task.createdById,
+      created_by_name: task.createdByName,
+      updated_by_id: task.updatedById,
+      updated_by_name: task.updatedByName,
+    };
+    const { data, error } = await client
+      .from('agenda_tasks')
+      .insert(payload)
+      .select('*')
+      .single();
+
+    if (error) {
+      return { ok: false, message: logAndFormatError('agenda_tasks', 'Ekleme (INSERT)', error) };
+    }
+    return {
+      ok: true,
+      data: taskRowToTask(data as Record<string, unknown>),
+      message: 'Ajanda görevi Supabase veritabanına kaydedildi.',
+    };
+  } catch (err) {
+    return { ok: false, message: logAndFormatError('agenda_tasks', 'Ekleme (INSERT)', err) };
+  }
+}
+
+export async function updateTaskInSupabase(
+  config: SupabaseConfig,
+  id: string,
+  task: AgendaTask
+): Promise<SupabaseResult<AgendaTask>> {
+  try {
+    const client = getSupabaseClient(config);
+    const payload = {
+      title: task.title,
+      type: task.type,
+      due_date: task.dueDate,
+      due_time: task.dueTime,
+      related_property_id: task.relatedPropertyId || null,
+      related_property_title: task.relatedPropertyTitle || null,
+      related_customer_name: task.relatedCustomerName || null,
+      assigned_to_id: task.assignedToId,
+      assigned_to_name: task.assignedToName,
+      completed: task.completed,
+      notes: task.notes,
+      updated_by_id: task.updatedById,
+      updated_by_name: task.updatedByName,
+      updated_at: new Date().toISOString(),
+    };
+    const { data, error } = await client
+      .from('agenda_tasks')
+      .update(payload)
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (error) {
+      return { ok: false, message: logAndFormatError('agenda_tasks', 'Güncelleme (UPDATE)', error) };
+    }
+    return {
+      ok: true,
+      data: taskRowToTask(data as Record<string, unknown>),
+      message: 'Görev Supabase üzerinde güncellendi.',
+    };
+  } catch (err) {
+    return { ok: false, message: logAndFormatError('agenda_tasks', 'Güncelleme (UPDATE)', err) };
+  }
+}
+
+export async function deleteTaskInSupabase(
+  config: SupabaseConfig,
+  id: string
+): Promise<SupabaseResult> {
+  try {
+    const client = getSupabaseClient(config);
+    const { error } = await client.from('agenda_tasks').delete().eq('id', id);
+    if (error) {
+      return { ok: false, message: logAndFormatError('agenda_tasks', 'Silme (DELETE)', error) };
+    }
+    return { ok: true, message: 'Görev Supabase tablosundan silindi.' };
+  } catch (err) {
+    return { ok: false, message: logAndFormatError('agenda_tasks', 'Silme (DELETE)', err) };
+  }
+}
+
+// ---------- ANNOUNCEMENTS CRUD ----------
+
+export async function createAnnouncementInSupabase(
+  config: SupabaseConfig,
+  ann: Announcement
+): Promise<SupabaseResult<Announcement>> {
+  try {
+    const client = getSupabaseClient(config);
+    const payload = {
+      title: ann.title,
+      message: ann.message,
+      priority: ann.priority,
+      created_by_id: ann.createdById,
+      created_by_name: ann.createdByName,
+    };
+    const { data, error } = await client
+      .from('announcements')
+      .insert(payload)
+      .select('*')
+      .single();
+
+    if (error) {
+      return { ok: false, message: logAndFormatError('announcements', 'Ekleme (INSERT)', error) };
+    }
+    return {
+      ok: true,
+      data: announcementRowToAnnouncement(data as Record<string, unknown>),
+      message: 'Duyuru Supabase veritabanına kaydedildi.',
+    };
+  } catch (err) {
+    return { ok: false, message: logAndFormatError('announcements', 'Ekleme (INSERT)', err) };
+  }
+}
+
+export async function deleteAnnouncementInSupabase(
+  config: SupabaseConfig,
+  id: string
+): Promise<SupabaseResult> {
+  try {
+    const client = getSupabaseClient(config);
+    const { error } = await client.from('announcements').delete().eq('id', id);
+    if (error) {
+      return { ok: false, message: logAndFormatError('announcements', 'Silme (DELETE)', error) };
+    }
+    return { ok: true, message: 'Duyuru Supabase tablosundan silindi.' };
+  } catch (err) {
+    return { ok: false, message: logAndFormatError('announcements', 'Silme (DELETE)', err) };
+  }
+}
+
 // ---------- ACTIVITY_LOGS CRUD ----------
 
 export async function insertActivityLogInSupabase(
@@ -979,6 +1480,101 @@ export async function insertActivityLogInSupabase(
   } catch (err) {
     return { ok: false, message: logAndFormatError('activity_logs', 'Ekleme (INSERT)', err) };
   }
+}
+
+// ---------- REALTIME SUBSCRIPTION (Ofis İçi Anlık Senkronizasyon) ----------
+
+export interface RealtimeSyncCallbacks {
+  onPortfolioChange: (event: 'INSERT' | 'UPDATE' | 'DELETE', record?: Property, deletedId?: string) => void;
+  onCustomerChange: (event: 'INSERT' | 'UPDATE' | 'DELETE', record?: Customer, deletedId?: string) => void;
+  onDemandChange: (event: 'INSERT' | 'UPDATE' | 'DELETE', record?: Demand, deletedId?: string) => void;
+  onProfileChange: (event: 'INSERT' | 'UPDATE' | 'DELETE', record?: Advisor, deletedId?: string) => void;
+  onActivityChange: (event: 'INSERT' | 'UPDATE' | 'DELETE', record?: ActivityLog, deletedId?: string) => void;
+  onContractChange: (event: 'INSERT' | 'UPDATE' | 'DELETE', record?: RentalContract, deletedId?: string) => void;
+  onTaskChange: (event: 'INSERT' | 'UPDATE' | 'DELETE', record?: AgendaTask, deletedId?: string) => void;
+  onAnnouncementChange: (event: 'INSERT' | 'UPDATE' | 'DELETE', record?: Announcement, deletedId?: string) => void;
+  onStatusChange?: (status: string) => void;
+}
+
+export function subscribeToSupabaseRealtime(
+  config: SupabaseConfig | undefined,
+  callbacks: RealtimeSyncCallbacks
+): { unsubscribe: () => void } {
+  if (!isSupabaseConfigured(config)) {
+    return { unsubscribe: () => undefined };
+  }
+
+  const client = getSupabaseClient(config);
+  const channelName = `kolaybaki-office-realtime-${Date.now()}`;
+
+  const handlePayload = <T>(
+    payload: RealtimePostgresChangesPayload<Record<string, unknown>>,
+    mapper: (row: Record<string, unknown>) => T,
+    cb: (event: 'INSERT' | 'UPDATE' | 'DELETE', record?: T, deletedId?: string) => void
+  ) => {
+    const evt = payload.eventType;
+    if (evt === 'DELETE') {
+      const oldId = String((payload.old as { id?: unknown })?.id ?? '');
+      if (oldId) cb('DELETE', undefined, oldId);
+    } else if (evt === 'INSERT' || evt === 'UPDATE') {
+      const row = payload.new as Record<string, unknown> | undefined;
+      if (row && row.id !== undefined) {
+        cb(evt, mapper(row));
+      }
+    }
+  };
+
+  const channel = client
+    .channel(channelName)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'portfolios' },
+      (payload) => handlePayload(payload, portfolioRowToProperty, callbacks.onPortfolioChange)
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'customers' },
+      (payload) => handlePayload(payload, customerRowToCustomer, callbacks.onCustomerChange)
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'requests' },
+      (payload) => handlePayload(payload, requestRowToDemand, callbacks.onDemandChange)
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'profiles' },
+      (payload) => handlePayload(payload, (r) => profileRowToAdvisor(r, 1), callbacks.onProfileChange)
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'activity_logs' },
+      (payload) => handlePayload(payload, activityRowToLog, callbacks.onActivityChange)
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'rental_contracts' },
+      (payload) => handlePayload(payload, contractRowToContract, callbacks.onContractChange)
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'agenda_tasks' },
+      (payload) => handlePayload(payload, taskRowToTask, callbacks.onTaskChange)
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'announcements' },
+      (payload) => handlePayload(payload, announcementRowToAnnouncement, callbacks.onAnnouncementChange)
+    )
+    .subscribe((status) => {
+      callbacks.onStatusChange?.(status);
+    });
+
+  return {
+    unsubscribe: () => {
+      void client.removeChannel(channel);
+    },
+  };
 }
 
 // ---------- Bulk Push (Sync local records to relational tables) ----------

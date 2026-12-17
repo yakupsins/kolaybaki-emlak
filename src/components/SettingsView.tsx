@@ -21,7 +21,9 @@ import {
 } from 'lucide-react';
 import {
   fetchAllFromSupabase,
+  isSupabaseConfigured,
   pushDatabaseToSupabase,
+  resolveSupabaseConfig,
   SUPABASE_SETUP_SQL,
   testSupabaseConnection,
 } from '../services/supabaseService';
@@ -82,7 +84,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [cloudError, setCloudError] = useState<string | null>(null);
 
   const isBroker = currentAdvisor.role === 'Broker';
-  const isCloudConnected = Boolean(supabaseConfig.url && supabaseConfig.anonKey);
+  const resolvedCloud = resolveSupabaseConfig(supabaseConfig);
+  const isCloudConnected = isSupabaseConfigured(supabaseConfig);
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -99,21 +102,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const buildConfig = (connectedFlag?: boolean): SupabaseConfig => ({
-    url: url.trim(),
-    anonKey: anonKey.trim(),
-    tableName: 'portfolios',
-    autoSync: true,
-    lastSyncedAt: supabaseConfig.lastSyncedAt,
-    connected: connectedFlag ?? supabaseConfig.connected,
-  });
+  const buildConfig = (connectedFlag?: boolean): SupabaseConfig => {
+    const manualUrl = url.trim();
+    const manualKey = anonKey.trim();
+    const candidate: SupabaseConfig = {
+      url: manualUrl,
+      anonKey: manualKey,
+      tableName: 'portfolios',
+      autoSync: true,
+      lastSyncedAt: supabaseConfig.lastSyncedAt,
+      connected: connectedFlag ?? isSupabaseConfigured({ ...supabaseConfig, url: manualUrl, anonKey: manualKey }),
+    };
+    return candidate;
+  };
 
   const handleSaveSupabase = async (e: React.FormEvent) => {
     e.preventDefault();
     setCloudError(null);
-    const cfg = buildConfig(Boolean(url.trim() && anonKey.trim()));
+    const cfg = buildConfig();
     onUpdateSupabaseConfig(cfg);
-    if (cfg.url && cfg.anonKey) {
+    if (isSupabaseConfigured(cfg)) {
       setBusy(true);
       const testRes = await testSupabaseConnection(cfg);
       onUpdateSupabaseConfig({ ...cfg, connected: testRes.ok });
@@ -128,7 +136,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
       setBusy(false);
     } else {
-      onNotify('info', 'Supabase bağlantısı temizlendi.');
+      onNotify('info', 'Manuel bağlantı bilgileri temizlendi; yerel moda geçildi.');
     }
   };
 
@@ -237,9 +245,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h2 className="font-display text-2xl font-semibold text-[#0F172A]">
-            Ayarlar, Ekip Yetkileri & Veritabanı
-          </h2>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="font-display text-2xl font-semibold text-[#0F172A]">
+              Ayarlar, Ekip Yetkileri & Veritabanı
+            </h2>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                isCloudConnected
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-amber-50 border-amber-200 text-amber-800'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  isCloudConnected ? 'bg-emerald-600' : 'bg-amber-600'
+                }`}
+              />
+              {isCloudConnected ? 'Bulut Senkronizasyonu Aktif (Otomatik)' : 'Yerel Mod'}
+            </span>
+          </div>
           <p className="text-xs text-slate-500 mt-0.5">
             Ekip rolleri, uzmanlık etiketleri, ortak bulut bağlantısı ve JSON/CSV yedekleme
           </p>
@@ -581,13 +605,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
 
               <p className="text-[11px] text-slate-500 pt-2 border-t border-slate-100">
-                Son yerel kayıt: <span className="font-mono-num">{formatDateTimeTR(db.updatedAt)}</span>
+                {isCloudConnected ? 'Son güncelleme:' : 'Son yerel kayıt:'}{' '}
+                <span className="font-mono-num">{formatDateTimeTR(db.updatedAt)}</span>
               </p>
             </section>
 
             {/* Supabase Cloud Layer */}
             <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-              <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
                 <div className="flex items-center gap-2">
                   <Cloud className="w-4 h-4 text-[#C5A028]" />
                   <h3 className="text-base font-semibold text-[#0F172A]">
@@ -595,11 +620,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </h3>
                 </div>
                 <span
-                  className={`text-xs font-semibold ${
-                    isCloudConnected ? 'text-emerald-700' : 'text-amber-700'
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                    isCloudConnected
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-amber-50 border-amber-200 text-amber-800'
                   }`}
                 >
-                  {isCloudConnected ? 'Yapılandırıldı' : 'Bağlı Değil'}
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      isCloudConnected ? 'bg-emerald-600' : 'bg-amber-600'
+                    }`}
+                  />
+                  {isCloudConnected ? 'Bulut Senkronizasyonu Aktif (Otomatik)' : 'Yerel Mod'}
                 </span>
               </div>
 
@@ -612,7 +644,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="url"
                     value={url}
                     onChange={(e) => setUrl(e.target.value)}
-                    placeholder="https://proje-id.supabase.co"
+                    placeholder={
+                      resolvedCloud.hasEnv
+                        ? 'Ortam değişkeninden otomatik okunuyor (VITE_SUPABASE_URL)'
+                        : 'https://proje-id.supabase.co'
+                    }
                     className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono-num"
                   />
                 </div>
@@ -625,17 +661,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="password"
                     value={anonKey}
                     onChange={(e) => setAnonKey(e.target.value)}
-                    placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6..."
+                    placeholder={
+                      resolvedCloud.hasEnv
+                        ? 'Ortam değişkeninden otomatik okunuyor (VITE_SUPABASE_ANON_KEY)'
+                        : 'eyJhbGciOiJIUzI1NiIsInR5cCI6...'
+                    }
                     className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono-num"
                   />
                 </div>
 
-                <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-[11px] text-slate-600">
-                  Bağlantı aktif olduğunda ekleme, güncelleme ve silme işlemleri doğrudan{' '}
-                  <strong className="text-[#0F172A]">
-                    portfolios, customers, requests, profiles, activity_logs
-                  </strong>{' '}
-                  tablolarına yazılır.
+                <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-[11px] text-slate-600 space-y-1">
+                  <p>
+                    {resolvedCloud.source === 'env' ? (
+                      <>
+                        <strong className="text-emerald-800">Ortam Değişkenleri Aktif:</strong>{' '}
+                        Alanlar boş bırakıldığı için Vercel / sistem ortam değişkenlerindeki Supabase bağlantısı otomatik kullanılıyor.
+                      </>
+                    ) : resolvedCloud.source === 'manual' ? (
+                      <>
+                        <strong className="text-[#0F172A]">Manuel Bağlantı Aktif:</strong>{' '}
+                        Yukarıda girilen URL ve Anon Key kullanılıyor. Alanları boşaltıp kaydederseniz varsa ortam değişkenlerine dönülür.
+                      </>
+                    ) : (
+                      <>
+                        Ortam değişkeni bulunamadı. Bağlanmak için yukarıya Supabase Project URL ve Anon Key girin.
+                      </>
+                    )}
+                  </p>
+                  <p>
+                    Bağlantı aktif olduğunda ekleme, güncelleme ve silme işlemleri anlık Realtime senkronizasyonuyla doğrudan{' '}
+                    <strong className="text-[#0F172A]">
+                      portfolios, customers, requests, profiles, activity_logs
+                    </strong>{' '}
+                    tabloları üzerinden yürütülür.
+                  </p>
                 </div>
 
                 {cloudError && (

@@ -35,6 +35,7 @@ import { ReportsView } from './components/ReportsView';
 import { SettingsView } from './components/SettingsView';
 import { ToastContainer, ToastMessage } from './components/ToastContainer';
 import { ToolsView } from './components/ToolsView';
+import { createInitialDatabase } from './data/seedData';
 import {
   exportDatabaseJson,
   loadDatabase,
@@ -45,21 +46,31 @@ import {
   saveSupabaseConfig,
 } from './services/storageService';
 import {
+  createAnnouncementInSupabase,
+  createContractInSupabase,
   createCustomerInSupabase,
   createPortfolioInSupabase,
   createProfileInSupabase,
   createRequestInSupabase,
+  createTaskInSupabase,
+  deleteAnnouncementInSupabase,
+  deleteContractInSupabase,
   deleteCustomerInSupabase,
   deletePortfolioInSupabase,
   deleteRequestInSupabase,
+  deleteTaskInSupabase,
   fetchAllFromSupabase,
   fetchProfilesFromSupabase,
   insertActivityLogInSupabase,
   isSupabaseConfigured,
+  resolveSupabaseConfig,
+  subscribeToSupabaseRealtime,
+  updateContractInSupabase,
   updateCustomerInSupabase,
   updatePortfolioInSupabase,
   updateProfileInSupabase,
   updateRequestInSupabase,
+  updateTaskInSupabase,
 } from './services/supabaseService';
 import {
   ActivityLog,
@@ -100,11 +111,13 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 export default function App() {
-  const [db, setDb] = useState<OfficeDatabase>(() => loadDatabase());
+  const [supabaseConfig, setSupabaseConfig] = useState<SupabaseConfig>(() => loadSupabaseConfig());
+  const [db, setDb] = useState<OfficeDatabase>(() =>
+    isSupabaseConfigured(loadSupabaseConfig()) ? createInitialDatabase() : loadDatabase()
+  );
   const [sessionAdvisorId, setSessionAdvisorId] = useState<string | null>(() =>
     loadSessionAdvisorId()
   );
-  const [supabaseConfig, setSupabaseConfig] = useState<SupabaseConfig>(() => loadSupabaseConfig());
 
   // Site always opens on Public Vitrin (no mandatory login wall!)
   const [surfaceMode, setSurfaceMode] = useState<'vitrin' | 'auth' | 'crm'>('vitrin');
@@ -131,7 +144,8 @@ export default function App() {
     return found;
   }, [db.advisors, sessionAdvisorId]);
 
-  const isCloudConnected = isSupabaseConfigured(supabaseConfig);
+  const resolvedCloud = useMemo(() => resolveSupabaseConfig(supabaseConfig), [supabaseConfig]);
+  const isCloudConnected = resolvedCloud.source !== 'none';
 
   const notify = useCallback((type: ToastMessage['type'], message: string) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -162,11 +176,14 @@ export default function App() {
           ...next,
           updatedAt: new Date().toISOString(),
         };
-        saveDatabase(stamped);
+        // Bulut bağlantısı (env veya manuel) aktifken veriler localStorage yerine doğrudan Supabase'de tutulur
+        if (!isSupabaseConfigured(supabaseConfig)) {
+          saveDatabase(stamped);
+        }
         return stamped;
       });
     },
-    []
+    [supabaseConfig]
   );
 
   const syncFromSupabase = useCallback(
@@ -191,6 +208,9 @@ export default function App() {
             demands: cloudData.demands,
             activities:
               cloudData.activities.length > 0 ? cloudData.activities : prev.activities,
+            contracts: cloudData.contracts,
+            tasks: cloudData.tasks,
+            announcements: cloudData.announcements,
             specialtyTags: Array.from(allTags),
           };
         });
@@ -200,7 +220,7 @@ export default function App() {
         reportSupabaseError(res.message);
       } else {
         setSupabaseErrorBanner(null);
-        const updatedCfg = {
+        const updatedCfg: SupabaseConfig = {
           ...cfg,
           connected: true,
           lastSyncedAt: new Date().toISOString(),
@@ -212,13 +232,102 @@ export default function App() {
     [commitDatabase, reportSupabaseError]
   );
 
+  // Uygulama ilk açıldığında ve aktif bulut bilgisi değiştiğinde verileri doğrudan Supabase'den çek
   useEffect(() => {
-    if (isSupabaseConfigured(supabaseConfig)) {
+    if (isCloudConnected) {
       void syncFromSupabase(supabaseConfig);
     }
-    // Run once on initial mount if Supabase is already configured
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [resolvedCloud.url, resolvedCloud.anonKey]);
+
+  // Ofis İçi Anlık Senkronizasyon (Supabase Realtime: INSERT, UPDATE, DELETE)
+  useEffect(() => {
+    if (!isCloudConnected) return;
+
+    const mergeById = <T extends { id: string }>(
+      list: T[],
+      event: 'INSERT' | 'UPDATE' | 'DELETE',
+      record?: T,
+      deletedId?: string,
+      prependOnInsert = true
+    ): T[] => {
+      if (event === 'DELETE') {
+        return deletedId ? list.filter((item) => item.id !== deletedId) : list;
+      }
+      if (!record) return list;
+      const exists = list.some((item) => item.id === record.id);
+      if (exists) {
+        return list.map((item) => (item.id === record.id ? record : item));
+      }
+      return prependOnInsert ? [record, ...list] : [...list, record];
+    };
+
+    const subscription = subscribeToSupabaseRealtime(supabaseConfig, {
+      onPortfolioChange: (event, record, deletedId) => {
+        commitDatabase((prev) => {
+          const nextTags = new Set(prev.specialtyTags);
+          record?.createdByTags?.forEach((t) => nextTags.add(t));
+          return {
+            ...prev,
+            properties: mergeById(prev.properties, event, record, deletedId, true),
+            specialtyTags: Array.from(nextTags),
+          };
+        });
+      },
+      onCustomerChange: (event, record, deletedId) => {
+        commitDatabase((prev) => ({
+          ...prev,
+          customers: mergeById(prev.customers, event, record, deletedId, true),
+        }));
+      },
+      onDemandChange: (event, record, deletedId) => {
+        commitDatabase((prev) => ({
+          ...prev,
+          demands: mergeById(prev.demands, event, record, deletedId, true),
+        }));
+      },
+      onProfileChange: (event, record, deletedId) => {
+        commitDatabase((prev) => {
+          const nextTags = new Set(prev.specialtyTags);
+          record?.tags?.forEach((t) => nextTags.add(t));
+          return {
+            ...prev,
+            advisors: mergeById(prev.advisors, event, record, deletedId, false),
+            specialtyTags: Array.from(nextTags),
+          };
+        });
+      },
+      onActivityChange: (event, record, deletedId) => {
+        commitDatabase((prev) => ({
+          ...prev,
+          activities: mergeById(prev.activities, event, record, deletedId, true).slice(0, 200),
+        }));
+      },
+      onContractChange: (event, record, deletedId) => {
+        commitDatabase((prev) => ({
+          ...prev,
+          contracts: mergeById(prev.contracts, event, record, deletedId, true),
+        }));
+      },
+      onTaskChange: (event, record, deletedId) => {
+        commitDatabase((prev) => ({
+          ...prev,
+          tasks: mergeById(prev.tasks, event, record, deletedId, false),
+        }));
+      },
+      onAnnouncementChange: (event, record, deletedId) => {
+        commitDatabase((prev) => ({
+          ...prev,
+          announcements: mergeById(prev.announcements, event, record, deletedId, true),
+        }));
+      },
+    });
+
+    return () => {
+      subscription.unsubscribe();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resolvedCloud.url, resolvedCloud.anonKey, isCloudConnected]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -500,6 +609,17 @@ export default function App() {
         <OfflineIndicator />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
+    );
+  }
+
+  if (surfaceMode === 'crm' && syncingCloud && sessionAdvisorId && !currentAdvisor) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
+        <div className="text-center space-y-2">
+          <div className="w-8 h-8 border-2 border-[#0F172A] border-t-[#C5A028] rounded-full animate-spin mx-auto" />
+          <p className="text-xs font-medium text-slate-600">Supabase verileri yükleniyor...</p>
+        </div>
+      </div>
     );
   }
 
@@ -1111,7 +1231,7 @@ export default function App() {
     notify('info', 'Talep silindi.');
   };
 
-  const handleSaveContract = (
+  const handleSaveContract = async (
     data: Omit<
       RentalContract,
       'id' | 'createdById' | 'createdByName' | 'createdAt' | 'updatedById' | 'updatedByName' | 'updatedAt'
@@ -1120,31 +1240,45 @@ export default function App() {
     const now = new Date().toISOString();
     if (data.id) {
       const editId = data.id;
+      const existing = db.contracts.find((c) => c.id === editId);
+      const updatedContract: RentalContract = {
+        ...(existing || ({} as RentalContract)),
+        ...data,
+        id: editId,
+        createdById: existing?.createdById ?? currentAdvisor.id,
+        createdByName: existing?.createdByName ?? currentAdvisor.name,
+        createdAt: existing?.createdAt ?? now,
+        updatedById: currentAdvisor.id,
+        updatedByName: currentAdvisor.name,
+        updatedAt: now,
+      };
+
+      let savedContract = updatedContract;
+      if (isCloudConnected) {
+        const res = editId.startsWith('cont-')
+          ? await createContractInSupabase(supabaseConfig, updatedContract)
+          : await updateContractInSupabase(supabaseConfig, editId, updatedContract);
+        if (!res.ok || !res.data) {
+          reportSupabaseError(res.message);
+          return;
+        }
+        savedContract = res.data;
+        setSupabaseErrorBanner(null);
+      }
+
+      const log = makeLog('Sözleşme', savedContract.id, savedContract.propertyTitle, 'Güncellendi', `Kiracı: ${savedContract.tenantName}`, currentAdvisor);
       commitDatabase((prev) => ({
         ...prev,
-        contracts: prev.contracts.map((c) =>
-          c.id === editId
-            ? {
-                ...c,
-                ...data,
-                id: c.id,
-                updatedById: currentAdvisor.id,
-                updatedByName: currentAdvisor.name,
-                updatedAt: now,
-              }
-            : c
-        ),
-        activities: [
-          makeLog('Sözleşme', editId, data.propertyTitle, 'Güncellendi', `Kiracı: ${data.tenantName}`, currentAdvisor),
-          ...prev.activities,
-        ],
+        contracts: prev.contracts.map((c) => (c.id === editId ? savedContract : c)),
+        activities: [log, ...prev.activities],
       }));
+      void persistActivityLog(log);
       notify('success', 'Kira sözleşmesi güncellendi.');
     } else {
-      const id = `cont-${Date.now()}`;
+      const tempId = `cont-${Date.now()}`;
       const newContract: RentalContract = {
         ...data,
-        id,
+        id: tempId,
         createdById: currentAdvisor.id,
         createdByName: currentAdvisor.name,
         createdAt: now,
@@ -1152,33 +1286,53 @@ export default function App() {
         updatedByName: currentAdvisor.name,
         updatedAt: now,
       };
+
+      let savedContract = newContract;
+      if (isCloudConnected) {
+        const res = await createContractInSupabase(supabaseConfig, newContract);
+        if (!res.ok || !res.data) {
+          reportSupabaseError(res.message);
+          return;
+        }
+        savedContract = res.data;
+        setSupabaseErrorBanner(null);
+      }
+
+      const log = makeLog('Sözleşme', savedContract.id, savedContract.propertyTitle, 'Eklendi', `Kiracı: ${savedContract.tenantName}`, currentAdvisor);
       commitDatabase((prev) => ({
         ...prev,
-        contracts: [newContract, ...prev.contracts],
-        activities: [
-          makeLog('Sözleşme', id, newContract.propertyTitle, 'Eklendi', `Kiracı: ${newContract.tenantName}`, currentAdvisor),
-          ...prev.activities,
-        ],
+        contracts: [savedContract, ...prev.contracts],
+        activities: [log, ...prev.activities],
       }));
+      void persistActivityLog(log);
       notify('success', 'Yeni kira sözleşmesi kaydedildi.');
     }
   };
 
-  const handleDeleteContract = (id: string) => {
+  const handleDeleteContract = async (id: string) => {
     const target = db.contracts.find((c) => c.id === id);
     if (!target) return;
+
+    if (isCloudConnected && !id.startsWith('cont-')) {
+      const res = await deleteContractInSupabase(supabaseConfig, id);
+      if (!res.ok) {
+        reportSupabaseError(res.message);
+        return;
+      }
+      setSupabaseErrorBanner(null);
+    }
+
+    const log = makeLog('Sözleşme', id, target.propertyTitle, 'Silindi', 'Sözleşme silindi.', currentAdvisor);
     commitDatabase((prev) => ({
       ...prev,
       contracts: prev.contracts.filter((c) => c.id !== id),
-      activities: [
-        makeLog('Sözleşme', id, target.propertyTitle, 'Silindi', 'Sözleşme silindi.', currentAdvisor),
-        ...prev.activities,
-      ],
+      activities: [log, ...prev.activities],
     }));
+    void persistActivityLog(log);
     notify('info', 'Kira sözleşmesi silindi.');
   };
 
-  const handleSaveTask = (
+  const handleSaveTask = async (
     data: Omit<
       AgendaTask,
       'id' | 'createdById' | 'createdByName' | 'createdAt' | 'updatedById' | 'updatedByName' | 'updatedAt'
@@ -1187,31 +1341,45 @@ export default function App() {
     const now = new Date().toISOString();
     if (data.id) {
       const editId = data.id;
+      const existing = db.tasks.find((t) => t.id === editId);
+      const updatedTask: AgendaTask = {
+        ...(existing || ({} as AgendaTask)),
+        ...data,
+        id: editId,
+        createdById: existing?.createdById ?? currentAdvisor.id,
+        createdByName: existing?.createdByName ?? currentAdvisor.name,
+        createdAt: existing?.createdAt ?? now,
+        updatedById: currentAdvisor.id,
+        updatedByName: currentAdvisor.name,
+        updatedAt: now,
+      };
+
+      let savedTask = updatedTask;
+      if (isCloudConnected) {
+        const res = editId.startsWith('task-')
+          ? await createTaskInSupabase(supabaseConfig, updatedTask)
+          : await updateTaskInSupabase(supabaseConfig, editId, updatedTask);
+        if (!res.ok || !res.data) {
+          reportSupabaseError(res.message);
+          return;
+        }
+        savedTask = res.data;
+        setSupabaseErrorBanner(null);
+      }
+
+      const log = makeLog('Ajanda', savedTask.id, savedTask.title, 'Güncellendi', `${savedTask.type} · ${savedTask.dueDate}`, currentAdvisor);
       commitDatabase((prev) => ({
         ...prev,
-        tasks: prev.tasks.map((t) =>
-          t.id === editId
-            ? {
-                ...t,
-                ...data,
-                id: t.id,
-                updatedById: currentAdvisor.id,
-                updatedByName: currentAdvisor.name,
-                updatedAt: now,
-              }
-            : t
-        ),
-        activities: [
-          makeLog('Ajanda', editId, data.title, 'Güncellendi', `${data.type} · ${data.dueDate}`, currentAdvisor),
-          ...prev.activities,
-        ],
+        tasks: prev.tasks.map((t) => (t.id === editId ? savedTask : t)),
+        activities: [log, ...prev.activities],
       }));
+      void persistActivityLog(log);
       notify('success', 'Ajanda görevi güncellendi.');
     } else {
-      const id = `task-${Date.now()}`;
+      const tempId = `task-${Date.now()}`;
       const newTask: AgendaTask = {
         ...data,
-        id,
+        id: tempId,
         createdById: currentAdvisor.id,
         createdByName: currentAdvisor.name,
         createdAt: now,
@@ -1219,89 +1387,137 @@ export default function App() {
         updatedByName: currentAdvisor.name,
         updatedAt: now,
       };
+
+      let savedTask = newTask;
+      if (isCloudConnected) {
+        const res = await createTaskInSupabase(supabaseConfig, newTask);
+        if (!res.ok || !res.data) {
+          reportSupabaseError(res.message);
+          return;
+        }
+        savedTask = res.data;
+        setSupabaseErrorBanner(null);
+      }
+
+      const log = makeLog('Ajanda', savedTask.id, savedTask.title, 'Eklendi', `${savedTask.type} · ${savedTask.dueDate} ${savedTask.dueTime}`, currentAdvisor);
       commitDatabase((prev) => ({
         ...prev,
-        tasks: [newTask, ...prev.tasks],
-        activities: [
-          makeLog('Ajanda', id, newTask.title, 'Eklendi', `${newTask.type} · ${newTask.dueDate} ${newTask.dueTime}`, currentAdvisor),
-          ...prev.activities,
-        ],
+        tasks: [savedTask, ...prev.tasks],
+        activities: [log, ...prev.activities],
       }));
+      void persistActivityLog(log);
       notify('success', 'Yeni görev ajandaya eklendi.');
     }
   };
 
-  const handleToggleTask = (id: string) => {
+  const handleToggleTask = async (id: string) => {
     const target = db.tasks.find((t) => t.id === id);
     if (!target) return;
     const nextCompleted = !target.completed;
+    const updatedTask: AgendaTask = {
+      ...target,
+      completed: nextCompleted,
+      updatedById: currentAdvisor.id,
+      updatedByName: currentAdvisor.name,
+      updatedAt: new Date().toISOString(),
+    };
+
+    let savedTask = updatedTask;
+    if (isCloudConnected && !id.startsWith('task-')) {
+      const res = await updateTaskInSupabase(supabaseConfig, id, updatedTask);
+      if (!res.ok || !res.data) {
+        reportSupabaseError(res.message);
+        return;
+      }
+      savedTask = res.data;
+      setSupabaseErrorBanner(null);
+    }
+
+    const log = makeLog(
+      'Ajanda',
+      savedTask.id,
+      savedTask.title,
+      'Durum Değişti',
+      nextCompleted ? 'Görev tamamlandı.' : 'Görev tekrar açıldı.',
+      currentAdvisor
+    );
     commitDatabase((prev) => ({
       ...prev,
-      tasks: prev.tasks.map((t) =>
-        t.id === id
-          ? {
-              ...t,
-              completed: nextCompleted,
-              updatedById: currentAdvisor.id,
-              updatedByName: currentAdvisor.name,
-              updatedAt: new Date().toISOString(),
-            }
-          : t
-      ),
-      activities: [
-        makeLog(
-          'Ajanda',
-          id,
-          target.title,
-          'Durum Değişti',
-          nextCompleted ? 'Görev tamamlandı.' : 'Görev tekrar açıldı.',
-          currentAdvisor
-        ),
-        ...prev.activities,
-      ],
+      tasks: prev.tasks.map((t) => (t.id === id ? savedTask : t)),
+      activities: [log, ...prev.activities],
     }));
+    void persistActivityLog(log);
     notify('success', nextCompleted ? 'Görev tamamlandı.' : 'Görev tekrar açıldı.');
   };
 
-  const handleDeleteTask = (id: string) => {
+  const handleDeleteTask = async (id: string) => {
     const target = db.tasks.find((t) => t.id === id);
     if (!target) return;
+
+    if (isCloudConnected && !id.startsWith('task-')) {
+      const res = await deleteTaskInSupabase(supabaseConfig, id);
+      if (!res.ok) {
+        reportSupabaseError(res.message);
+        return;
+      }
+      setSupabaseErrorBanner(null);
+    }
+
+    const log = makeLog('Ajanda', id, target.title, 'Silindi', 'Görev silindi.', currentAdvisor);
     commitDatabase((prev) => ({
       ...prev,
       tasks: prev.tasks.filter((t) => t.id !== id),
-      activities: [
-        makeLog('Ajanda', id, target.title, 'Silindi', 'Görev silindi.', currentAdvisor),
-        ...prev.activities,
-      ],
+      activities: [log, ...prev.activities],
     }));
+    void persistActivityLog(log);
     notify('info', 'Görev silindi.');
   };
 
-  const handleAddAnnouncement = (data: {
+  const handleAddAnnouncement = async (data: {
     title: string;
     message: string;
     priority: Announcement['priority'];
   }) => {
-    const id = `ann-${Date.now()}`;
+    const tempId = `ann-${Date.now()}`;
     const newAnn: Announcement = {
-      id,
+      id: tempId,
       ...data,
       createdById: currentAdvisor.id,
       createdByName: currentAdvisor.name,
       createdAt: new Date().toISOString(),
     };
+
+    let savedAnn = newAnn;
+    if (isCloudConnected) {
+      const res = await createAnnouncementInSupabase(supabaseConfig, newAnn);
+      if (!res.ok || !res.data) {
+        reportSupabaseError(res.message);
+        return;
+      }
+      savedAnn = res.data;
+      setSupabaseErrorBanner(null);
+    }
+
+    const log = makeLog('Duyuru', savedAnn.id, savedAnn.title, 'Eklendi', `${savedAnn.priority} olarak yayınlandı.`, currentAdvisor);
     commitDatabase((prev) => ({
       ...prev,
-      announcements: [newAnn, ...prev.announcements],
-      activities: [
-        makeLog('Duyuru', id, newAnn.title, 'Eklendi', `${newAnn.priority} olarak yayınlandı.`, currentAdvisor),
-        ...prev.activities,
-      ],
+      announcements: [savedAnn, ...prev.announcements],
+      activities: [log, ...prev.activities],
     }));
+    void persistActivityLog(log);
     notify('success', 'Duyuru yayınlandı.');
   };
 
-  const handleDeleteAnnouncement = (id: string) => {
+  const handleDeleteAnnouncement = async (id: string) => {
+    if (isCloudConnected && !id.startsWith('ann-')) {
+      const res = await deleteAnnouncementInSupabase(supabaseConfig, id);
+      if (!res.ok) {
+        reportSupabaseError(res.message);
+        return;
+      }
+      setSupabaseErrorBanner(null);
+    }
+
     commitDatabase((prev) => ({
       ...prev,
       announcements: prev.announcements.filter((a) => a.id !== id),
